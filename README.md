@@ -53,6 +53,9 @@ https://github.com/user-attachments/assets/4b527946-7bd0-415c-82aa-96a59dc2a429
 Apps from the Start menu and the Store, files, folders. Yuppi learns what you
 open most and puts it on top. New files show up on their own.
 
+Typed it wrong? `notpad` still finds Notepad. Right-click a result to rename,
+copy or delete it.
+
 <br clear="all">
 
 <picture>
