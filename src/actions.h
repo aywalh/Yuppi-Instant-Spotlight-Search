@@ -3,7 +3,7 @@
 #include <windows.h>
 #include <string>
 
-bool recycle(HWND owner, const std::wstring& path);                                  // Windows asks first where there is no bin
+bool delete_item(HWND owner, const std::wstring& path, bool for_good);               // Windows asks before anything is gone for good
 std::wstring rename_item(HWND owner, const std::wstring& path, const std::wstring& name); // new path, empty if it did not happen
 void copy_file(HWND owner, const std::wstring& path, bool cut);                      // for pasting in Explorer
 void open_with(HWND owner, const std::wstring& path);

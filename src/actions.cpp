@@ -5,13 +5,13 @@
 #include <filesystem>
 using Microsoft::WRL::ComPtr;
 
-static ComPtr<IFileOperation> operation(HWND owner, const std::wstring& path, ComPtr<IShellItem>& item) {
+static ComPtr<IFileOperation> operation(HWND owner, const std::wstring& path, ComPtr<IShellItem>& item, DWORD flags = FOF_ALLOWUNDO | FOFX_ADDUNDORECORD) {
     ComPtr<IFileOperation> op;
     if (FAILED(SHCreateItemFromParsingName(path.c_str(), nullptr, IID_PPV_ARGS(&item))) ||
         FAILED(CoCreateInstance(CLSID_FileOperation, nullptr, CLSCTX_ALL, IID_PPV_ARGS(&op)))) return {};
     op->SetOwnerWindow(owner);
     // Never deletes for good without asking: drives without a recycle bin bring up Windows' own warning.
-    if (FAILED(op->SetOperationFlags(FOF_ALLOWUNDO | FOF_WANTNUKEWARNING | FOFX_ADDUNDORECORD))) return {};
+    if (FAILED(op->SetOperationFlags(flags | FOF_WANTNUKEWARNING))) return {};
     return op;
 }
 
@@ -20,9 +20,9 @@ static bool perform(IFileOperation* op) {
     return SUCCEEDED(op->PerformOperations()) && SUCCEEDED(op->GetAnyOperationsAborted(&aborted)) && !aborted;
 }
 
-bool recycle(HWND owner, const std::wstring& path) {
+bool delete_item(HWND owner, const std::wstring& path, bool for_good) {
     ComPtr<IShellItem> item;
-    auto op = operation(owner, path, item);
+    auto op = for_good ? operation(owner, path, item, 0) : operation(owner, path, item);
     return op && SUCCEEDED(op->DeleteItem(item.Get(), nullptr)) && perform(op.Get()) &&
            GetFileAttributesW(path.c_str()) == INVALID_FILE_ATTRIBUTES;
 }

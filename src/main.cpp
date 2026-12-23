@@ -43,7 +43,7 @@ constexpr int kPage = 8;
 constexpr wchar_t kClass[] = L"YuppiLauncher";
 enum : UINT { WM_RESULTS = WM_APP + 1, WM_ICON, WM_INFO, WM_INDEX, WM_UPDATE, WM_TRAY, WM_SHOWME, WM_CHANGED };
 enum : UINT { ID_OPEN = 1, ID_AUTOSTART, ID_UPDATE, ID_ADMIN, ID_QUIT, ID_HOTKEY = 100 };
-enum : UINT { DO_OPEN = 1, DO_ADMIN, DO_WITH, DO_REVEAL, DO_TERMINAL, DO_COPY, DO_CUT, DO_PATH, DO_RENAME, DO_RECYCLE, DO_UNINSTALL, DO_PROPERTIES };
+enum : UINT { DO_OPEN = 1, DO_ADMIN, DO_WITH, DO_REVEAL, DO_TERMINAL, DO_COPY, DO_CUT, DO_PATH, DO_RENAME, DO_RECYCLE, DO_DELETE, DO_UNINSTALL, DO_PROPERTIES };
 enum : UINT_PTR { TIMER_CARET = 1, TIMER_UPDATE, TIMER_FIT, TIMER_BAR };
 
 struct Hotkey { UINT mod; const wchar_t* de; const wchar_t* en; };
@@ -877,11 +877,11 @@ static void start_rename(const Item& it) {
 }
 
 // Runs in a thread because the shell can show dialogs or wait for a disk, and tells the window what changed.
-static void change(const std::wstring& path, std::optional<std::wstring> name) {
-    std::thread([path, name] {
+static void change(const std::wstring& path, std::optional<std::wstring> name, bool for_good = false) {
+    std::thread([path, name, for_good] {
         (void)CoInitializeEx(nullptr, COINIT_APARTMENTTHREADED | COINIT_DISABLE_OLE1DDE);
         auto what = std::make_unique<std::pair<std::wstring, std::wstring>>(path, L"");
-        bool ok = name ? !(what->second = rename_item(g_wnd, path, *name)).empty() : recycle(g_wnd, path);
+        bool ok = name ? !(what->second = rename_item(g_wnd, path, *name)).empty() : delete_item(g_wnd, path, for_good);
         if (ok && PostMessageW(g_wnd, WM_CHANGED, 0, LPARAM(what.get()))) what.release();
         CoUninitialize();
     }).detach();
@@ -1133,6 +1133,7 @@ static void item_menu(POINT at) {
         line();
         add(DO_RENAME, L"Umbenennen\tF2", L"Rename\tF2");
         add(DO_RECYCLE, L"In den Papierkorb", L"Move to Recycle Bin");
+        add(DO_DELETE, L"Endgültig löschen…", L"Delete permanently…");
     }
     if (app) {
         line();
@@ -1165,6 +1166,7 @@ static void item_menu(POINT at) {
     case DO_PATH: copy(file); break;
     case DO_RENAME: start_rename(it); break;
     case DO_RECYCLE: change(file, {}); break;
+    case DO_DELETE: change(file, {}, true); break;
     case DO_UNINSTALL: activate({Kind::Folder, L"", L"", L"ms-settings:appsfeatures"}, OPEN, false); break;
     case DO_PROPERTIES: hide(); show_properties(file); break;
     }
