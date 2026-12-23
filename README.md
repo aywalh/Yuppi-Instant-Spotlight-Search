@@ -10,7 +10,7 @@
   <img align="right" src="docs/readme/start.svg" alt="">
 </picture>
 
-# Yuppi — Instant Spotlight Search for Windows
+# Yuppi
 
 Press two keys, type, Enter. Yuppi finds every app, file and folder on your
 Windows PC. Free and open source.
@@ -40,7 +40,7 @@ The files aren't code-signed yet, so Windows may warn you the first time.
 
 <br clear="all">
 
-https://github.com/user-attachments/assets/6be859f4-c2e9-441a-b75f-d61d8817e7c9
+https://github.com/user-attachments/assets/995c8ee1-ff3a-4c3d-8ea8-dfa49879094a
 
 <picture>
   <source media="(max-width: 543px)" srcset="docs/readme/find-s.svg">
