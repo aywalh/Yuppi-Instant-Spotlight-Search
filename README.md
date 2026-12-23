@@ -40,6 +40,8 @@ The files aren't code-signed yet, so Windows may warn you the first time.
 
 <br clear="all">
 
+https://github.com/user-attachments/assets/6be859f4-c2e9-441a-b75f-d61d8817e7c9
+
 <picture>
   <source media="(max-width: 543px)" srcset="docs/readme/find-s.svg">
   <source media="(max-width: 1279px)" srcset="docs/readme/find-m.svg">
