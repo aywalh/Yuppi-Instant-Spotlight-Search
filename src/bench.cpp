@@ -1,4 +1,4 @@
-// Measures and checks the engine: bench [--compare | --selftest | --idle] [data dir]
+// Measures and checks the engine: bench [--compare | --selftest | --query] [data dir]
 #ifndef NOMINMAX
 #define NOMINMAX
 #endif
@@ -6,6 +6,7 @@
 #define WIN32_LEAN_AND_MEAN
 #endif
 #include "engine.h"
+#include "fuzzy.h"
 
 #include <windows.h>
 #include <psapi.h>
@@ -106,7 +107,7 @@ struct Row {
     const char* what;
     std::wstring q;
     std::vector<double> yuppi, ev;
-    uint64_t n = 0, en = 0;
+    uint64_t n = 0, en = 0, fuzzy = 0;
 };
 
 static double pick(std::vector<double> v, double p) {
@@ -123,6 +124,22 @@ static bool wait_ready(yuppi::Engine& e, double limit_s, bool full) {
         Sleep(1);
     }
     return false;
+}
+
+// bench --query [data dir]: answers the lines of standard input, to look at the ranking.
+static int answer(const std::wstring& dir) {
+    yuppi::Engine e(dir);
+    e.start();
+    if (!wait_ready(e, 7200, true)) return puts("index did not complete"), 1;
+    for (char line[512]; fgets(line, sizeof line, stdin);) {
+        wchar_t q[512];
+        q[MultiByteToWideChar(CP_UTF8, 0, line, int(strcspn(line, "\r\n")), q, 511)] = 0;
+        auto r = e.search(q);
+        printf("\n== %s: %llu exact, %llu similar, %.2f ms\n", u8s(q).c_str(), (unsigned long long)r.total, (unsigned long long)r.fuzzy, r.ms);
+        for (size_t i = r.hits.size() - std::min<size_t>(r.hits.size(), size_t(r.fuzzy) + 3); i < r.hits.size(); i++)
+            printf("%c %6d  %s\n", r.hits[i].fuzzy ? '~' : '=', r.hits[i].score, u8s(r.hits[i].path).c_str());
+    }
+    return 0;
 }
 
 static int bench(const std::wstring& dir, bool compare) {
@@ -148,6 +165,9 @@ static int bench(const std::wstring& dir, bool compare) {
         {"1 character", L"e"},       {"1 character, rarer", L"q"}, {"2 characters", L"co"},
         {"common word", L"config"},  {"rare word", L"notepad"},    {"no match", L"zqxjvkwpt"},
         {"two terms", L"visual studio"}, {"extension", L"*.pdf"},  {"path term", L"windows\\system32"},
+        {"typo, 6 letters", L"notpad"}, {"typo, 7 letters", L"ntoepda"}, {"typo, 10 letters", L"screnshoot"},
+        {"typo, two terms", L"vaccation fotos"}, {"joined words", L"rechnungjanaur"}, {"typo, 5 letters", L"blnde"},
+        {"typo with filter", L"file: setingz *.json"}, {"no match, 8 letters", L"qzxvwkjh"}, {"long", L"visualstudioinstalerservcie"},
         {"umlaut", L"\u00fcber"},    {"umlaut, upper case", L"\u00c4"},
     };
     const std::wstring typed = L"screenshot";
@@ -167,7 +187,7 @@ static int bench(const std::wstring& dir, bool compare) {
         } else {
             auto t = Clock::now();
             auto x = e.search(r.q, 50);
-            r.yuppi.push_back(ms_since(t)), r.n = x.total;
+            r.yuppi.push_back(ms_since(t)), r.n = x.total, r.fuzzy = x.fuzzy;
         }
     };
     for (int round = 0; round < 50; round++)
@@ -178,15 +198,30 @@ static int bench(const std::wstring& dir, bool compare) {
         }
     print_memory("right after searching");
 
-    printf("\n%-24s %-18s %9s %9s %10s", "", "query", "median ms", "p99 ms", "matches");
+    printf("\n%-24s %-18s %9s %9s %9s %10s %7s", "", "query", "median ms", "p95 ms", "worst ms", "matches", "similar");
     if (compare) printf(" | Everything: %7s %9s %10s", "median", "p99", "matches");
     puts("");
     for (auto& r : rows) {
-        printf("%-24s %-18s %9.3f %9.3f %10llu", r.what, u8s(r.q).c_str(), pick(r.yuppi, .5), pick(r.yuppi, .99), (unsigned long long)r.n);
+        printf("%-24s %-18s %9.3f %9.3f %9.3f %10llu %7llu", r.what, u8s(r.q).c_str(), pick(r.yuppi, .5), pick(r.yuppi, .95), pick(r.yuppi, 1), (unsigned long long)r.n, (unsigned long long)r.fuzzy);
         if (compare) printf(" |             %7.3f %9.3f %10llu", pick(r.ev, .5), pick(r.ev, .99), (unsigned long long)r.en);
         puts("");
     }
-    puts("");
+    // A newer query must not wait for a similar-names pass that is still running.
+    std::vector<double> waits;
+    int cancelled = 0;
+    for (int i = 0; i < 100; i++) {
+        std::atomic<bool> entered{false};
+        bool stopped = false;
+        std::thread old([&] { entered = true, stopped = e.search(L"screnshoot").cancelled; });
+        while (!entered) std::this_thread::yield();
+        for (auto t = Clock::now(); ms_since(t) < 4;) {}
+        auto t = Clock::now();
+        auto x = e.search(L"readme");
+        double wait = ms_since(t) - x.ms;
+        old.join();
+        if (stopped) cancelled++, waits.push_back(wait);  // otherwise a busy machine held this thread back too long
+    }
+    printf("\nnewer query waited for a running old one: median %.3f ms, worst %.3f ms (%d of 100 overlapped)\n\n", pick(waits, .5), pick(waits, 1), cancelled);
     Sleep(6000);
     print_memory("idle");
     fired = 0;
@@ -207,7 +242,8 @@ static void touch(const fs::path& p) {
 }
 static std::vector<std::wstring> names(yuppi::Engine& e, const wchar_t* q) {
     std::vector<std::wstring> r;
-    for (auto& h : e.search(q).hits) r.push_back(h.name);
+    for (auto& h : e.search(q).hits)
+        if (!h.fuzzy) r.push_back(h.name);
     return r;
 }
 static bool eventually(const std::function<bool()>& f) {
@@ -358,12 +394,119 @@ static void selftest(const fs::path& base) {
     }
 }
 
+static void selftest_fuzzy(const fs::path& base) {
+    using yuppi::fuzzy_score;
+    CHECK(fuzzy_score(L"Vacation Photos", L"vacationphotos") == 1000 && fuzzy_score(L"NotePad", L"note-pad") == 1000);
+    CHECK(fuzzy_score(L"M\u00fcnchen", L"munchen") == 1000 && fuzzy_score(L"\u00c4rger", L"arger") == 1000 && fuzzy_score(L"\u0130zmir", L"izmir") == 1000);
+    CHECK(fuzzy_score(L"\u041f\u0440\u0438\u0432\u0435\u0442", L"\u043f\u0440\u0435\u0432\u0435\u0442") > 700);
+    CHECK(fuzzy_score(L"notepad", L"ntoepad") == fuzzy_score(L"notepad", L"notxpad"));  // a swap is one error
+    CHECK(fuzzy_score(L"notepad", L"notxpad") > fuzzy_score(L"notepad", L"xotepad"));   // first letter
+    CHECK(fuzzy_score(L"notepad", L"notpad") > fuzzy_score(L"notepad", L"notpax") && fuzzy_score(L"notepad", L"notpax") > 0);
+    CHECK(fuzzy_score(L"screenshot", L"scrxxnshxt") > 0 && !fuzzy_score(L"screenshot", L"xcrxxnshxt"));  // 3 of 10, not 4
+    CHECK(fuzzy_score(L"abcd", L"abxd") > 0 && !fuzzy_score(L"abcd", L"axyd") && !fuzzy_score(L"abc", L"abx") && fuzzy_score(L"abc", L"abc") == 1000);
+    CHECK(fuzzy_score(L"Visual Studio Code", L"code vsual") > 0 && !fuzzy_score(L"Visual Studio Code", L"code qqqq"));
+    CHECK(!fuzzy_score(L"43wtzyqwbr7embd.o", L"wrtzpq"));
+    CHECK(!fuzzy_score(L"Rechnung 2023", L"2024") && !fuzzy_score(L"", L"abcd") && !fuzzy_score(L"abcd", L"") && !fuzzy_score(L"abcd", L"-- .") && !fuzzy_score(std::wstring(3000, L'a'), std::wstring(80, L'a')));
+    // The bit-parallel test and the careful one must agree on the number of errors.
+    std::mt19937 rng(3);
+    for (int i = 0; i < 20000; i++) {
+        std::wstring a, b;
+        for (int n = 4 + rng() % 12; n--;) a += wchar_t(L'a' + rng() % 4);
+        for (int n = rng() % 40; n--;) b += wchar_t(L'a' + rng() % 4);
+        yuppi::fuzzy::Term t;
+        yuppi::fuzzy::Text x;
+        t.set(a), x.set(b);
+        std::fill(std::begin(x.word), std::end(x.word), uint8_t(2));
+        const int d = yuppi::fuzzy::best_errors(t, x.s, x.n), c = yuppi::fuzzy::term_cost(t, x);
+        if (c >= 0 ? c / yuppi::fuzzy::kError != d : d < t.k) { CHECK(!"error counts differ"); break; }
+    }
+    {
+        std::vector<std::wstring> apps;
+        for (int i = 0; i < 500; i++) apps.push_back(L"Application " + std::to_wstring(i * 7919) + L" Notpad Studio");
+        int sum = 0;
+        auto t = Clock::now();
+        for (auto& a : apps) sum += fuzzy_score(a, L"notepad");
+        printf("  500 app names that all match: %.3f ms\n", ms_since(t));
+        t = Clock::now();
+        for (auto& a : apps) sum += fuzzy_score(a, L"blender");
+        printf("  500 app names, none matches: %.3f ms\n", ms_since(t));
+        CHECK(sum > 0);
+    }
+
+    fs::path root = base / L"tree", data = base / L"data";
+    SetEnvironmentVariableW(L"YUPPI_ROOTS", root.c_str());
+    for (auto* f : {L"notepad.exe", L"Blender\\readme.md", L"vacation_photos.zip", L"Rechnung Januar 2025.pdf", L"st\u00e4dte\\M\u00fcnchen.txt",
+                    L"The Complete Project Documentation Draft.docx", L"QuarterlyReportFinal.xlsx", L"screenshot.png", L"screenshat.png",
+                    L"scre\u00e4nshxx.png", L"a9f3c1e07b2d.bin", L"hotpad.txt", L"mein-tagebuch.txt"})
+        touch(root / f);
+    for (int i = 0; i < 8; i++) touch(root / (L"many" + std::to_wstring(i)) / L"template.txt");
+    touch(root / L"tempalte.txt");
+    fs::create_directories(root / L"Vacation Photos 2024");
+    fs::create_directories(root / L"Vacation Photos");
+    yuppi::Engine e(data);
+    e.start();
+    CHECK(wait_ready(e, 30, true));
+    auto similar = [&](const wchar_t* q) {
+        std::vector<std::wstring> r;
+        auto x = e.search(q);
+        uint64_t n = 0;
+        for (size_t i = 0; i < x.hits.size(); i++) {
+            if (x.hits[i].fuzzy) n++, r.push_back(x.hits[i].name);
+            CHECK(!i || (x.hits[i - 1].score >= x.hits[i].score && x.hits[i - 1].fuzzy <= x.hits[i].fuzzy));
+            for (size_t k = 0; k < i; k++) CHECK(x.hits[k].path != x.hits[i].path);
+        }
+        CHECK(n == x.fuzzy && n <= 20 && x.total == x.hits.size() - n);
+        return r;
+    };
+    auto first = [&](const wchar_t* q) { auto r = similar(q); return r.empty() ? std::wstring() : r[0]; };
+    auto has = [&](const wchar_t* q, const wchar_t* name) { auto r = similar(q); return std::find(r.begin(), r.end(), name) != r.end(); };
+
+    for (auto* q : {L"notpad", L"ntoepad", L"noteapd", L"NOTPAD", L"note-pad", L"notpad.exe"}) CHECK(first(q) == L"notepad.exe");
+    CHECK(first(L"vaccation fotos").starts_with(L"Vacation Photos") && has(L"vaccation fotos", L"Vacation Photos 2024"));
+    for (auto* q : {L"vacationphotos", L"vacation-photos", L"vacatoinphotos"})
+        CHECK(first(q) == L"Vacation Photos" && has(q, L"vacation_photos.zip") && has(q, L"Vacation Photos 2024"));
+    CHECK(e.search(L"VACATION photos").total == 3 && similar(L"VACATION photos").empty());
+    CHECK(first(L"blener") == L"Blender" && first(L"rechnungjanaur") == L"Rechnung Januar 2025.pdf");
+    for (auto* q : {L"munchen", L"muenchen", L"M\u00fcnchne"}) CHECK(first(q) == L"M\u00fcnchen.txt");
+    CHECK(first(L"documentaton") == L"The Complete Project Documentation Draft.docx" && first(L"projcet documentation") == first(L"documentaton"));
+    CHECK(first(L"reprotfinal") == L"QuarterlyReportFinal.xlsx" && first(L"tagebcuh") == L"mein-tagebuch.txt");
+    // Ranking: exact, then fewer errors first; the first letter counts more.
+    auto r = e.search(L"screenshot").hits;
+    CHECK(r.size() == 2 && r[0].name == L"screenshot.png" && !r[0].fuzzy && r[1].name == L"screenshat.png" && r[1].fuzzy);  // 3 errors: too far next to an exact one
+    r = e.search(L"screenshut").hits;
+    CHECK(r.size() == 3 && r[0].name != r[1].name && r[2].name == L"scre\u00e4nshxx.png" && r[1].score - r[2].score > 300);
+    CHECK(similar(L"notpad").size() == 2 && similar(L"notpad")[1] == L"hotpad.txt");
+    CHECK(e.search(L"template").total == 8 && similar(L"template").empty());         // enough exact ones
+    CHECK(e.search(L"tempalte").total == 1 && similar(L"tempalte").size() == 3);     // at most three of one name
+    CHECK(e.search(L"notpad", 1).hits.size() == 1 && e.search(L"tempalte", 1).fuzzy == 0 && e.search(L"tempalte", 2).fuzzy == 1);
+    // Filters hold, literal terms stay literal.
+    CHECK(similar(L"folder: vacatoin") == similar(L"vacatoin folder:") && similar(L"folder: vacatoin").size() == 2);
+    CHECK(similar(L"file: vacatoin") == std::vector<std::wstring>{L"vacation_photos.zip"} && first(L"vacatoin *.zip") == L"vacation_photos.zip");
+    CHECK(similar(L"vacatoin ext:pdf").empty() && first(L"rechnugn ext:pdf") == L"Rechnung Januar 2025.pdf");
+    CHECK(similar(L"\"notpad\"").empty() && similar(L"notpa*").empty() && similar(L"notpad.?xe").empty() && similar(L"tree\\notpad").empty());
+    CHECK(first(L"vacatoin \"2024\"") == L"Vacation Photos 2024" && similar(L"vacatoin \"2023\"").empty());
+    CHECK(first(L"tree\\ notpad") == L"notepad.exe" && similar(L"many1\\ notpad").empty());
+    // No junk
+    for (auto* q : {L"qzxvwkjh", L"qzxv", L"xy", L"a", L"notxyz", L"2026", L"zzzzzzzzzzzz", L"kfjdhg qwrt", L"---", L"\u4f60\u597d\u4e16\u754c"}) CHECK(similar(q).empty());
+    CHECK(similar(std::wstring(100, L'n').c_str()).empty());
+
+    // Live changes: added, renamed, deleted
+    touch(root / L"Kalender Ma\u00dfnahmen.txt");
+    CHECK(eventually([&] { return first(L"kalendre") == L"Kalender Ma\u00dfnahmen.txt"; }));
+    CHECK(first(L"massnahmen") == L"Kalender Ma\u00dfnahmen.txt" && similar(L"folder: kalendre").empty());
+    fs::rename(root / L"notepad.exe", root / L"wordpad.exe");
+    CHECK(eventually([&] { return first(L"wrodpad") == L"wordpad.exe" && !has(L"ntoepad", L"notepad.exe"); }));
+    fs::remove(root / L"Kalender Ma\u00dfnahmen.txt");
+    CHECK(eventually([&] { return similar(L"kalendre").empty(); }));
+}
+
 int wmain(int argc, wchar_t** argv) {
     SetConsoleOutputCP(CP_UTF8);
     setvbuf(stdout, nullptr, _IONBF, 0);
     std::wstring mode, dir;
     for (int i = 1; i < argc; i++) (argv[i][0] == L'-' ? mode : dir) = argv[i];
     if (dir.empty()) dir = (fs::temp_directory_path() / L"yuppi-bench").wstring();
+    if (mode == L"--query") return answer(dir);
     if (mode != L"--selftest") return bench(dir, mode == L"--compare");
 
     fs::path base = fs::temp_directory_path() / (L"yuppi-selftest-" + std::to_wstring(GetCurrentProcessId()));
@@ -373,6 +516,8 @@ int wmain(int argc, wchar_t** argv) {
             SetEnvironmentVariableW(L"YUPPI_NO_AVX2", *no_journal ? no_journal : nullptr);
             SetEnvironmentVariableW(L"YUPPI_COMPACT_AT", L"1000");
             printf("%s\n", *no_journal ? "directory notifications, SSE2" : "change journal, AVX2");
+            selftest_fuzzy(base);
+            fs::remove_all(base);
             selftest(base);
             fs::remove_all(base);
         }

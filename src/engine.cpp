@@ -6,6 +6,7 @@
 #endif
 #include "engine.h"
 #include "engine_index.h"
+#include "fuzzy.h"
 
 #include <immintrin.h>
 #include <intrin.h>
@@ -96,6 +97,7 @@ struct Term {
     std::string s;                  // folded text or pattern
     std::vector<std::string> ends;  // Suffix: any of these
     std::string_view head, tail;    // Path: around the last backslash
+    bool quoted = false;            // never matched loosely
     std::vector<u8> dir;            // Path, per directory: 1 = path contains s, 2 = path ends with head
 };
 
@@ -136,7 +138,7 @@ Query parse(std::wstring_view q) {
             else m.kind = Term::Glob;
         } else if (s.find('\\') != s.npos)
             m.kind = Term::Path;
-        m.s = std::move(s);
+        m.s = std::move(s), m.quoted = quoted;
         r.terms.push_back(std::move(m));
     }
     for (Term& t : r.terms)
@@ -161,6 +163,12 @@ std::string_view literal(const Term& t) {
         }
     return best;
 }
+
+constexpr size_t kFew = 8;           // fewer exact matches than this: look for similar names too
+constexpr size_t kFuzzyMax = 20;
+constexpr int kFuzzyRankStep = 3;    // where a file lies matters less than one error
+constexpr int kFuzzySpread = 450;    // similar names much worse than the best one are noise
+constexpr int kFuzzyBelow = 3000;    // puts them below every exact match
 
 constexpr int kExact = 1000, kStem = 900, kPrefix = 700, kWord = 500, kSub = 300, kWhole = 40;
 
@@ -272,6 +280,12 @@ struct Search {
         return best;
     }
 
+    static bool fits(const Term& t, std::string_view n) {
+        if (t.kind == Term::Plain) return n.find(t.s) != n.npos;
+        if (t.kind == Term::Glob) return glob(t.s, n);
+        return t.kind != Term::Suffix || std::any_of(t.ends.begin(), t.ends.end(), [&](auto& e) { return n.ends_with(e); });
+    }
+
     // Score of a name, or -1 if a term rules it out.
     int score_name(std::string_view n, size_t lead_at, size_t cased_at) const {
         int sum = 0;
@@ -282,12 +296,8 @@ struct Search {
                 size_t at = int(i) == lead ? lead_at : n.find(t.s);
                 if (at == n.npos) return -1;
                 s = classify_hit(n, t.s, at, cased_at);
-            } else if (t.kind == Term::Suffix) {
-                bool ok = false;
-                for (auto& e : t.ends) ok |= n.ends_with(e);
-                if (!ok) return -1;
-            } else if (t.kind == Term::Glob) {
-                if (!glob(t.s, n)) return -1;
+            } else if (!fits(t, n)) {
+                return -1;
             } else if (t.kind == Term::Path && !t.tail.empty() && n.starts_with(t.tail))
                 s = classify_hit(n, t.tail, 0, 0);
             sum += s;
@@ -309,8 +319,9 @@ struct Search {
         return true;
     }
 
-    void offer(Local& l, int score, u8 flags, u32 id) {
-        score += (int(flags & kRankMask) - kRankBase) * kRankStep;
+    // `step` is a template argument so that exact searches pay nothing for it.
+    template <int step = kRankStep> void offer(Local& l, int score, u8 flags, u32 id) {
+        score += (int(flags & kRankMask) - kRankBase) * step;
         u64 key = u64(score + 10000) << 32 | u32(~id);
         if (key <= floor.load(std::memory_order_relaxed)) return;
         if (l.best.size() == limit) {
@@ -560,6 +571,229 @@ struct Search {
             prev = {ix.generation, std::move(needles), std::move(all)};
         }
     }
+
+    // ---- similar names, after run() found only a few exact ones
+
+    std::vector<fuzzy::Term> loose;  // longest first
+    std::vector<const Term*> literal_terms;
+    std::vector<u32> exact;          // entries already found
+    u8 plain[128];                   // ASCII -> symbol
+    // Which letters of loose[0] does a name have? One bit each; bytes of
+    // non-ASCII letters count as all of them, those names get a closer look.
+    u64 letters[256] = {};
+    // The same for 32 bytes at once, 8 letters per group: a byte is letter i if
+    // bit i is set in both lo[low nibble] and hi[high nibble].
+    struct Group {
+        alignas(16) u8 lo[16] = {}, hi[16] = {};
+        u8 all = 0;
+    } groups[2];
+
+    struct Batch {
+        u32 k = 0, ref[4];
+        std::string_view n[4];
+        int len[4];
+        u8 s[4][fuzzy::kMaxText];
+    };
+
+    template <bool AVX> __forceinline bool has_letters(const char* p, u32 len) const {
+        const fuzzy::Term& t = loose[0];
+        if constexpr (!AVX) {
+            u64 have = 0;
+            for (u32 i = 0; i < len; i++) have |= letters[u8(p[i])];
+            return std::popcount(t.letters & ~have) <= t.k;
+        } else {
+            alignas(32) static constexpr struct Tail {
+                u8 b[64];
+                constexpr Tail() : b() { for (int i = 0; i < 32; i++) b[i] = 0xFF; }
+            } tail;
+            int missing = 0;
+            for (const Group& g : groups) {
+                if (!g.all) break;
+                const __m256i lo = _mm256_broadcastsi128_si256(_mm_load_si128((const __m128i*)g.lo));
+                const __m256i hi = _mm256_broadcastsi128_si256(_mm_load_si128((const __m128i*)g.hi));
+                __m256i have = _mm256_setzero_si256();
+                for (u32 i = 0; i < len; i += 32) {
+                    const __m256i x = _mm256_loadu_si256((const __m256i*)(p + i));
+                    const __m256i h = _mm256_and_si256(_mm256_srli_epi16(x, 4), _mm256_set1_epi8(15));
+                    __m256i m = _mm256_and_si256(_mm256_shuffle_epi8(lo, x), _mm256_shuffle_epi8(hi, h));
+                    m = _mm256_or_si256(m, _mm256_cmpgt_epi8(_mm256_setzero_si256(), x));
+                    if (len - i < 32) m = _mm256_and_si256(m, _mm256_loadu_si256((const __m256i*)(tail.b + 32 - (len - i))));
+                    have = _mm256_or_si256(have, m);
+                }
+                const __m128i r = _mm_or_si128(_mm256_castsi256_si128(have), _mm256_extracti128_si256(have, 1));
+                u64 v = u64(_mm_cvtsi128_si64(_mm_or_si128(r, _mm_unpackhi_epi64(r, r))));
+                v |= v >> 32, v |= v >> 16, v |= v >> 8;
+                missing += int(__popcnt(g.all & ~u32(v)));
+            }
+            return missing <= t.k;
+        }
+    }
+
+    // fuzzy::best_errors() for four names at once.
+    static void best_errors4(const fuzzy::Term& t, const Batch& b, int best[4]) {
+        const int n = std::max({b.len[0], b.len[1], b.len[2], b.len[3]});
+        const __m256i ones = _mm256_set1_epi64x(-1), one = _mm256_set1_epi64x(1);
+        const __m128i top = _mm_cvtsi32_si128(t.m - 1);
+        __m256i vp = ones, vn = _mm256_setzero_si256(), d0 = vn, before = vn, d = _mm256_set1_epi64x(t.m), low = d;
+        auto inv = [&](__m256i x) { return _mm256_xor_si256(x, ones); };
+        for (int i = 0; i < n; i++) {
+            const __m256i eq = _mm256_set_epi64x(t.eq[b.s[3][i]], t.eq[b.s[2][i]], t.eq[b.s[1][i]], t.eq[b.s[0][i]]);
+            const __m256i swap = _mm256_and_si256(_mm256_slli_epi64(_mm256_andnot_si256(d0, eq), 1), before);
+            const __m256i sum = _mm256_xor_si256(_mm256_add_epi64(_mm256_and_si256(eq, vp), vp), vp);
+            d0 = _mm256_or_si256(_mm256_or_si256(swap, sum), _mm256_or_si256(eq, vn));
+            __m256i hp = _mm256_or_si256(vn, inv(_mm256_or_si256(d0, vp))), hn = _mm256_and_si256(d0, vp);
+            d = _mm256_add_epi64(d, _mm256_and_si256(_mm256_srl_epi64(hp, top), one));
+            d = _mm256_sub_epi64(d, _mm256_and_si256(_mm256_srl_epi64(hn, top), one));
+            low = _mm256_min_epi32(low, d);
+            hp = _mm256_slli_epi64(hp, 1), hn = _mm256_slli_epi64(hn, 1);
+            vp = _mm256_or_si256(hn, inv(_mm256_or_si256(d0, hp))), vn = _mm256_and_si256(hp, d0);
+            before = eq;
+        }
+        alignas(32) long long r[4];
+        _mm256_store_si256((__m256i*)r, low);
+        for (int i = 0; i < 4; i++) best[i] = int(r[i]);
+    }
+
+    // The name in symbols, straight from its folded UTF-8.
+    int reduce(std::string_view n, u8* out) const {
+        const u8* sym = fuzzy::symbols();
+        int k = 0;
+        u8 high = 0;
+        for (char ch : n) {
+            high |= u8(ch);
+            out[k] = plain[ch & 0x7F];
+            k += out[k] != 0;
+        }
+        if (high < 0x80) return k;
+        k = 0;
+        for (wchar_t c : utf16(n))
+            if (u8 x = sym[c]) out[k++] = x;
+        return k;
+    }
+
+    template <bool AVX> __forceinline void check(Local& l, Batch& b, u32 ref, const char* p, u32 len) {
+        if (!has_letters<AVX>(p, len)) return;
+        b.ref[b.k] = ref, b.n[b.k] = {p, len};
+        b.len[b.k] = reduce(b.n[b.k], b.s[b.k]);
+        if (++b.k == 4) flush<AVX>(l, b);
+    }
+
+    template <bool AVX> void flush(Local& l, Batch& b) {
+        int d[4];
+        if constexpr (AVX) {
+            // Symbol 0 matches nothing, so it can fill up the shorter names.
+            for (u32 i = b.k; i < 4; i++) b.len[i] = 0;
+            const int n = std::max({b.len[0], b.len[1], b.len[2], b.len[3]});
+            for (u32 i = 0; i < 4; i++) memset(b.s[i] + b.len[i], 0, size_t(n - b.len[i]));
+            best_errors4(loose[0], b, d);
+        } else
+            for (u32 i = 0; i < b.k; i++) d[i] = fuzzy::best_errors(loose[0], b.s[i], b.len[i]);
+        for (u32 i = 0; i < b.k; i++)
+            if (d[i] <= loose[0].k) near_name(l, b.ref[i], b.n[i], b.s[i], b.len[i], d[i]);
+        b.k = 0;
+    }
+
+    void near_name(Local& l, u32 ref, std::string_view n, const u8* s, int len, int errors) {
+        for (size_t i = 1; i < loose.size(); i++) {
+            const int d = fuzzy::best_errors(loose[i], s, len);
+            if (d > loose[i].k) return;
+            errors += d;
+        }
+        constexpr int kTop = 1000 + (kRankMask - kRankBase) * kFuzzyRankStep;
+        if (errors > 4 || u64(kTop - errors * fuzzy::kError + 10001) << 32 <= floor.load(std::memory_order_relaxed)) return;
+        for (auto* t : literal_terms)
+            if (!fits(*t, n)) return;
+        fuzzy::Text x;
+        x.set(utf16(ix.original(ref)));  // capitals show where words start
+        fuzzy::Sum sum;
+        for (auto& t : loose)
+            if (!sum.add(t, x)) return;
+        // One name can have thousands of files; its three best places are enough.
+        u64 top[3] = {};
+        auto entry = [&](u32 id, u32 par, u8 flags) {
+            const u64 k = u64((flags & kRankMask) + 1) << 40 | u64(flags) << 32 | u32(~id);
+            if (k <= top[2] || (per_entry && !entry_ok(n, par, flags & kDir))) return;
+            if (std::find(exact.begin(), exact.end(), id) != exact.end()) return;
+            top[2] = k;
+            if (top[2] > top[1]) std::swap(top[1], top[2]);
+            if (top[1] > top[0]) std::swap(top[0], top[1]);
+        };
+        if (ref & kDelta) entry(ref, ix.xparent[ref & ~kDelta], ix.xflags[ref & ~kDelta]);
+        else
+            for (u32 e = ix.first[ref]; e < ix.first[ref + 1]; e++)
+                if (!bit(ix.dead, e)) entry(e, ix.parent[e], ix.flags[e]);
+        for (u64 k : top)
+            if (k) offer<kFuzzyRankStep>(l, sum.score(x), u8(k >> 32), ~u32(k));
+    }
+
+    template <bool AVX> void near_chunk(Local& l, Batch& b, const Index::Chunk& c) {
+        const Bucket& k = ix.buckets[c.bucket];
+        if (int(k.len) < loose[0].m - loose[0].k || k.len > fuzzy::kMaxText) return;
+        const char* p = ix.blob.data() + k.off + size_t(c.begin - k.first_name) * (k.len + 1);
+        for (u32 u = c.begin; u < c.end; u++, p += k.len + 1) check<AVX>(l, b, u, p, k.len);
+        flush<AVX>(l, b);
+    }
+
+    template <bool AVX> void near_overlay(Local& l, Batch& b, u32 begin, u32 end) {
+        for (u32 i = begin; i < end; i++) {
+            const Name n = ix.name(i | kDelta);
+            if (!(ix.xflags[i] & kDead) && n.len <= fuzzy::kMaxText) check<AVX>(l, b, i | kDelta, n.p, n.len);
+        }
+        flush<AVX>(l, b);
+    }
+
+    // False if the query has nothing that could be misspelled.
+    bool run_fuzzy(Pool& pool, size_t most) {
+        bool worth = false;
+        for (const Term& t : q.terms) {
+            fuzzy::Term f;
+            if (t.kind == Term::Plain && !t.quoted) {
+                if (f.set(utf16(t.s))) {
+                    worth |= f.k > 0;
+                    loose.push_back(f);
+                    continue;
+                }
+                if (f.m) return false;  // too long
+            }
+            literal_terms.push_back(&t);
+        }
+        if (!worth) return false;
+        std::sort(loose.begin(), loose.end(), [](auto& a, auto& b) { return a.m > b.m; });
+        const u8* sym = fuzzy::symbols();
+        for (int c = 0; c < 256; c++) {
+            if (c < 128) plain[c] = sym[c];
+            letters[c] = c >= 128 ? ~0ull : sym[c] ? fuzzy::letter_bit(sym[c]) : 0;
+        }
+        u32 g = 0;
+        u64 seen = 0;
+        for (int i = 0; i < loose[0].m && g < 16; i++) {
+            const u8 c = loose[0].s[i];
+            if (seen & fuzzy::letter_bit(c)) continue;
+            seen |= fuzzy::letter_bit(c);
+            Group& to = groups[g / 8];
+            const u8 one = u8(1 << g++ % 8);
+            to.all |= one;
+            if (c < 0x80) to.lo[c & 15] |= one, to.hi[c >> 4] |= one;
+        }
+        for (Local& l : locals) {
+            for (u64 k : l.best) exact.push_back(~u32(k));
+            l = {};
+        }
+        limit = most, floor = 0, next = 0;
+        constexpr u32 kOver = 4096;
+        const u32 base_tasks = u32(ix.chunks.size()), tasks = base_tasks + (ix.xcount() + kOver - 1) / kOver;
+        pool.run(tasks, [&](unsigned w) {
+            Local& l = locals[w];
+            Batch b;
+            for (u32 i; !stale() && (i = next++) < tasks;)
+                if (i < base_tasks) avx ? near_chunk<true>(l, b, ix.chunks[i]) : near_chunk<false>(l, b, ix.chunks[i]);
+                else {
+                    const u32 x = (i - base_tasks) * kOver, z = std::min(x + kOver, ix.xcount());
+                    avx ? near_overlay<true>(l, b, x, z) : near_overlay<false>(l, b, x, z);
+                }
+        });
+        return true;
+    }
 };
 
 // ================================================================ file system
@@ -770,7 +1004,14 @@ struct Engine::Impl {
                 if (q.terms.empty()) q.terms.push_back({Term::Glob, "*"});
                 s.run(pool, narrow);
                 if (s.stale()) r.cancelled = true;
-                else collect(s, limit, r);
+                else {
+                    collect(s, limit, r);
+                    const size_t room = limit - std::min(limit, r.hits.size());
+                    if (r.total < kFew && room && s.run_fuzzy(pool, std::min(room, kFuzzyMax))) {
+                        if (s.stale()) r.cancelled = true;
+                        else collect(s, room, r, true);
+                    }
+                }
             }
             if (forget) {
                 LARGE_INTEGER due;
@@ -783,15 +1024,18 @@ struct Engine::Impl {
         return r;
     }
 
-    void collect(Search& s, size_t limit, Result& r) {
+    void collect(Search& s, size_t limit, Result& r, bool fuzzy = false) {
         std::vector<u64> all;
         for (auto& l : s.locals) {
             r.total += l.total;
             all.insert(all.end(), l.best.begin(), l.best.end());
         }
         std::sort(all.begin(), all.end(), std::greater<>());
-        all.resize(std::min(all.size(), limit));
+        all.resize(std::min(all.size(), fuzzy ? std::min(limit, kFuzzyMax) : limit));
+        // With exact matches around, only close relatives are worth showing.
+        const int least = !fuzzy || all.empty() ? 0 : (r.hits.empty() ? int(all[0] >> 32) : 1000 + 10000) - kFuzzySpread;
         for (u64 k : all) {
+            if (int(k >> 32) < least) break;
             u32 id = ~u32(k);
             bool x = id & kDelta;
             u32 i = id & ~kDelta, par = x ? ix->xparent[i] : ix->parent[i];
@@ -802,7 +1046,8 @@ struct Engine::Impl {
             h.path += h.name;
             if (!par && h.path.size() == 2) h.path += L'\\';  // "C:" alone is not the root folder
             h.is_dir = (x ? ix->xflags[i] : ix->flags[i]) & kDir;
-            h.score = int(k >> 32) - 10000;
+            h.score = int(k >> 32) - 10000 - (fuzzy ? kFuzzyBelow : 0);
+            h.fuzzy = fuzzy, r.fuzzy += fuzzy;
             r.hits.push_back(std::move(h));
         }
     }

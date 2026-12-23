@@ -24,8 +24,10 @@
 #include <mutex>
 #include <optional>
 #include <thread>
+#include "actions.h"
 #include "apps.h"
 #include "engine.h"
+#include "fuzzy.h"
 #include "update.h"
 using Microsoft::WRL::ComPtr;
 namespace wuc = winrt::Windows::UI::Composition;
@@ -34,14 +36,15 @@ using winrt::Windows::Foundation::Numerics::float3;
 
 // ---------------------------------------------------------------- constants
 
-// In DIPs. The window is larger than the panel by kEdge on each side to leave room for the shadow.
+// In DIPs. The window is larger than the panel by kEdge on each side so the spring can overshoot.
 constexpr float kWidth = 680, kBar = 68, kRow = 50, kHead = 30, kView = 440, kFoot = 40, kPad = 10;
-constexpr float kRadius = 28, kEdge = 56, kFull = kBar + kView + kFoot;
+constexpr float kRadius = 28, kEdge = 8, kFull = kBar + kView + kFoot;
 constexpr int kPage = 8;
 constexpr wchar_t kClass[] = L"YuppiLauncher";
-enum : UINT { WM_RESULTS = WM_APP + 1, WM_ICON, WM_INFO, WM_INDEX, WM_UPDATE, WM_TRAY, WM_SHOWME };
+enum : UINT { WM_RESULTS = WM_APP + 1, WM_ICON, WM_INFO, WM_INDEX, WM_UPDATE, WM_TRAY, WM_SHOWME, WM_CHANGED };
 enum : UINT { ID_OPEN = 1, ID_AUTOSTART, ID_UPDATE, ID_ADMIN, ID_QUIT, ID_HOTKEY = 100 };
-enum : UINT_PTR { TIMER_CARET = 1, TIMER_UPDATE, TIMER_FIT };
+enum : UINT { DO_OPEN = 1, DO_ADMIN, DO_WITH, DO_REVEAL, DO_TERMINAL, DO_COPY, DO_CUT, DO_PATH, DO_RENAME, DO_RECYCLE, DO_UNINSTALL, DO_PROPERTIES };
+enum : UINT_PTR { TIMER_CARET = 1, TIMER_UPDATE, TIMER_FIT, TIMER_BAR };
 
 struct Hotkey { UINT mod; const wchar_t* de; const wchar_t* en; };
 constexpr Hotkey kHotkeys[] = {
@@ -58,6 +61,7 @@ enum class Kind { App, File, Folder, Web };
 struct Item {
     Kind kind;
     std::wstring title, sub, target;
+    bool similar = false;  // found despite typos
 };
 struct Results {
     uint64_t seq = 0;
@@ -85,6 +89,8 @@ static std::atomic<bool> g_index_dirty;
 static std::wstring g_text;                 // query being edited
 static size_t g_caret, g_anchor;
 static bool g_caret_on = true;
+static std::optional<Item> g_rename;       // the search bar holds its new name
+static std::wstring g_before_rename;        // the query to go back to
 static Results g_res;
 static uint64_t g_seq;                      // last query sent
 static int g_sel, g_hotkey = -1;
@@ -92,6 +98,9 @@ static std::vector<float> g_y;              // top of each row inside the list
 static std::vector<std::pair<float, const wchar_t*>> g_heads;
 static float g_list, g_scroll;              // list height, scroll position
 static std::optional<UINT> g_enter;         // Enter pressed before its results arrived
+static bool g_bar_hot;                      // mouse is over the scroll bar
+static float g_bar;                         // 0 = thin, 1 = thick
+static std::optional<float> g_drag;         // where on the thumb it was grabbed
 static POINT g_mouse{-1, -1};
 static Update g_update;
 static bool g_update_ready, g_update_busy;
@@ -163,13 +172,14 @@ static void search_loop() {
 
             std::wstring fq = fold(q);
             std::vector<std::pair<int, const App*>> hit;
-            std::vector<Item> files;
+            std::vector<Item> files, similar;
             {
                 std::lock_guard lk(g_mx);
                 for (auto& a : apps)
                     if (int s = match_name(a.name, a.folded, fq)) hit.push_back({s + 20 * std::min(g_usage.count(a.target), 20), &a});
                 for (auto& h : found.hits)
-                    if (!same_app_shortcut(h.path)) files.push_back({h.is_dir ? Kind::Folder : Kind::File, h.name, std::filesystem::path(h.path).parent_path().native(), h.path});
+                    if (!same_app_shortcut(h.path))
+                        (h.fuzzy ? similar : files).push_back({h.is_dir ? Kind::Folder : Kind::File, h.name, std::filesystem::path(h.path).parent_path().native(), h.path, h.fuzzy});
                 // ponytail: only lifts used files that made the engine's top 50
                 std::ranges::stable_sort(files, std::greater{}, [](const Item& i) { return g_usage.count(i.target); });
             }
@@ -177,7 +187,16 @@ static void search_loop() {
             res->total += hit.size();
             if (hit.size() > 6) hit.resize(6);
             for (auto& [s, a] : hit) res->items.push_back({Kind::App, a->name, L"App", a->target});
+            if (hit.empty()) { // maybe a typo
+                std::vector<std::pair<int, const App*>> close;
+                for (auto& a : apps)
+                    if (int s = yuppi::fuzzy_score(a.name, q)) close.push_back({s, &a});
+                std::ranges::stable_sort(close, std::greater{}, [](auto& p) { return p.first; });
+                if (close.size() > 4) close.resize(4);
+                for (size_t i = close.size(); i--;) similar.insert(similar.begin(), {Kind::App, close[i].second->name, L"App", close[i].second->target, true});
+            }
             std::ranges::move(files, std::back_inserter(res->items));
+            std::ranges::move(similar, std::back_inserter(res->items));
             res->items.push_back({Kind::Web, T(L"Im Web suchen: ", L"Search the web: ") + q, L"google.com", q});
         }
         {
@@ -340,17 +359,6 @@ static void make_scene() {
         target.StartAnimation(prop, e);
     };
 
-    auto shadow = u.c.CreateDropShadow();
-    shadow.BlurRadius(44);
-    shadow.Opacity(.55f);
-    shadow.Color({255, 0, 0, 0});
-    shadow.Offset({0, 14, 0});
-    auto caster = u.c.CreateSpriteVisual();
-    caster.Shadow(shadow);
-    caster.Offset({10, 6, 0});
-    follow(caster, L"Size", L"s.Size - Vector2(20, 16)");
-    u.stage.Children().InsertAtTop(caster);
-
     auto panel = u.c.CreateContainerVisual();
     panel.Size({kWidth, kFull});
     panel.Clip(u.c.CreateGeometricClip(u.shape));
@@ -500,6 +508,7 @@ static std::wstring number(uint64_t n) {
 }
 
 static std::wstring footer() {
+    if (g_rename) return T(L"Neuen Namen eingeben", L"Type the new name");
     if (g_update_busy) return T(L"Update wird geladen…", L"Downloading update…");
     if (g_update_ready) return T(L"Update ", L"Update ") + g_update.version + T(L" ist da, hier klicken", L" is ready, click here");
     auto st = g_engine->status();
@@ -507,12 +516,19 @@ static std::wstring footer() {
     wchar_t ms[32];
     swprintf_s(ms, L"%.1f ms", g_res.ms);
     if (g_de) std::replace(ms, ms + wcslen(ms), L'.', L',');
-    return number(g_res.total) + T(L" Treffer · ", L" results · ") + ms + (st.indexing ? T(L" · Index wird ergänzt", L" · still indexing") : L"");
+    auto similar = std::ranges::count_if(g_res.items, [](auto& i) { return i.similar; });
+    return (g_res.total || !similar ? number(g_res.total) + T(L" Treffer · ", L" results · ") : T(L"Ähnliche Treffer: ", L"Similar results: ") + number(uint64_t(similar)) + L" · ") + ms + (st.indexing ? T(L" · Index wird ergänzt", L" · still indexing") : L"");
 }
 
 static bool any() { return !g_res.items.empty(); }
 static float view() { return std::min(g_list, kView); }
 static float height() { return any() ? kBar + view() + kFoot : kBar; }
+
+struct Thumb { float top, len; }; // below the bar, in DIPs
+static Thumb thumb() {
+    float room = view() - 16, len = std::max(28.f, room * view() / g_list);
+    return {kBar + 8 + (room - len) * g_scroll / std::max(1.f, g_list - view()), len};
+}
 
 static void arrange() {
     g_y.clear();
@@ -520,9 +536,9 @@ static void arrange() {
     float y = 0;
     int last = -1;
     for (auto& i : g_res.items) {
-        int group = i.kind == Kind::App ? 0 : i.kind == Kind::Web ? 2 : 1;
+        int group = i.kind == Kind::Web ? 3 : i.similar ? 2 : i.kind == Kind::App ? 0 : 1;
         if (group != last) {
-            const wchar_t* names[] = {L"Apps", T(L"Dateien und Ordner", L"Files and folders"), L"Web"};
+            const wchar_t* names[] = {L"Apps", T(L"Dateien und Ordner", L"Files and folders"), T(L"Ähnliche Treffer", L"Similar results"), L"Web"};
             g_heads.push_back({y, names[group]});
             y += kHead;
             last = group;
@@ -602,7 +618,7 @@ static void paint() {
     if (g_text.empty() && g_hotkey >= 0) hint(kWidth - 24, (kBar - kFoot) / 2, L"", T(kHotkeys[g_hotkey].de, kHotkeys[g_hotkey].en));
 
     if (any()) {
-        std::wstring mark = fold(g_text);
+        std::wstring mark = fold(g_rename ? g_before_rename : g_text);
         g_brush->SetColor(faint);
         g_dc->FillRectangle({kPad * 2, kBar - 1, kWidth - kPad * 2, kBar}, g_brush.Get());
         g_dc->PushAxisAlignedClip({0, kBar, kWidth, kBar + view()}, D2D1_ANTIALIAS_MODE_ALIASED);
@@ -635,18 +651,21 @@ static void paint() {
             }
         }
         if (g_list > view()) {
-            float len = view() - 16, bar = std::max(28.f, len * view() / g_list);
-            float y = kBar + 8 + (len - bar) * g_scroll / (g_list - view());
-            g_brush->SetColor({1, 1, 1, .25f});
-            g_dc->FillRoundedRectangle({{kWidth - 7, y, kWidth - 4, y + bar}, 1.5f, 1.5f}, g_brush.Get());
+            auto [y, len] = thumb();
+            float thick = 3 + 4 * g_bar, right = kWidth - 4;
+            g_brush->SetColor({1, 1, 1, .06f * g_bar});
+            g_dc->FillRoundedRectangle({{right - thick, kBar + 8, right, kBar + view() - 8}, thick / 2, thick / 2}, g_brush.Get());
+            g_brush->SetColor({1, 1, 1, .25f + (g_drag ? .35f : .2f) * g_bar});
+            g_dc->FillRoundedRectangle({{right - thick, y, right, y + len}, thick / 2, thick / 2}, g_brush.Get());
         }
         g_dc->PopAxisAlignedClip();
         float fy = kBar + view();
         g_brush->SetColor(faint);
         g_dc->FillRectangle({kPad * 2, fy, kWidth - kPad * 2, fy + 1}, g_brush.Get());
-        text(footer(), g_f_sub.Get(), 24, fy, 330, kFoot, g_update_ready ? accent : dim);
-        float x = hint(kWidth - 22, fy, T(L"Öffnen", L"Open"), L"Enter");
-        if (g_res.items[g_sel].kind != Kind::Web) hint(x, fy, T(L"Im Ordner zeigen", L"Show in folder"), T(L"Strg Enter", L"Ctrl Enter"));
+        text(footer(), g_f_sub.Get(), 24, fy, 330, kFoot, g_update_ready || g_rename ? accent : dim);
+        float x = hint(kWidth - 22, fy, g_rename ? T(L"Umbenennen", L"Rename") : T(L"Öffnen", L"Open"), L"Enter");
+        if (g_rename) hint(x, fy, T(L"Abbrechen", L"Cancel"), L"Esc");
+        else if (g_res.items[g_sel].kind != Kind::Web) hint(x, fy, T(L"Im Ordner zeigen", L"Show in folder"), T(L"Strg Enter", L"Ctrl Enter"));
     }
     HRESULT hr = g_dc->EndDraw();
     g_dc->SetTarget(nullptr);
@@ -701,7 +720,21 @@ static void appear() {
 
 // ---------------------------------------------------------------- actions
 
+static void end_rename() {
+    if (!g_rename) return;
+    g_rename.reset();
+    g_text = g_before_rename;
+    g_anchor = g_caret = g_text.size();
+    if (g_res.seq != g_seq) send_query(); // results that came in meanwhile were dropped
+    redraw();
+}
+
 static void hide() {
+    end_rename();
+    EndMenu();
+    if (g_drag) ReleaseCapture();
+    g_bar_hot = false;
+    g_bar = 0;
     ShowWindow(g_wnd, SW_HIDE);
     KillTimer(g_wnd, TIMER_CARET);
 }
@@ -783,17 +816,19 @@ static void run(Item it, bool reveal, bool admin) { // own thread: the shell can
 
 enum : UINT { OPEN = 0, REVEAL = 1, ADMIN = 2 };
 
-static void activate(UINT how) {
-    if (g_res.seq != g_seq) { g_enter = how; return; } // results still belong to an older query
-    if (g_sel >= int(g_res.items.size())) return;
-    Item it = g_res.items[g_sel];
-    if (it.kind != Kind::Web && how != REVEAL) {
+static void activate(Item it, UINT how, bool count = true) {
+    if (count && it.kind != Kind::Web && how != REVEAL) {
         std::lock_guard lk(g_mx);
         g_usage.bump(it.target);
     }
     AllowSetForegroundWindow(ASFW_ANY);
     hide();
     std::thread(run, std::move(it), how == REVEAL, how == ADMIN).detach();
+}
+
+static void activate(UINT how) {
+    if (g_res.seq != g_seq) { g_enter = how; return; } // results still belong to an older query
+    if (g_sel < int(g_res.items.size())) activate(g_res.items[g_sel], how);
 }
 
 static void copy(const std::wstring& s) {
@@ -824,9 +859,40 @@ static std::wstring pasted() {
 
 static void edited() {
     g_caret_on = true;
+    if (g_rename) return redraw();
     g_enter.reset();
     send_query();
     redraw();
+}
+
+static void start_rename(const Item& it) {
+    g_rename = it;
+    g_before_rename = g_text;
+    g_text = it.title;
+    size_t dot = it.kind == Kind::File ? it.title.rfind(L'.') : it.title.npos;
+    g_anchor = 0;
+    g_caret = dot == it.title.npos || !dot ? it.title.size() : dot; // typing keeps the extension
+    g_caret_on = true;
+    redraw();
+}
+
+// Runs in a thread because the shell can show dialogs or wait for a disk, and tells the window what changed.
+static void change(const std::wstring& path, std::optional<std::wstring> name) {
+    std::thread([path, name] {
+        (void)CoInitializeEx(nullptr, COINIT_APARTMENTTHREADED | COINIT_DISABLE_OLE1DDE);
+        auto what = std::make_unique<std::pair<std::wstring, std::wstring>>(path, L"");
+        bool ok = name ? !(what->second = rename_item(g_wnd, path, *name)).empty() : recycle(g_wnd, path);
+        if (ok && PostMessageW(g_wnd, WM_CHANGED, 0, LPARAM(what.get()))) what.release();
+        CoUninitialize();
+    }).detach();
+}
+
+static void finish_rename() {
+    std::wstring path = g_rename->target, was = g_rename->title, name = g_text;
+    while (!name.empty() && (name.back() == L' ' || name.back() == L'.')) name.pop_back(); // Windows drops these anyway
+    if (name.empty() || name.find_first_of(L"\\/:*?\"<>|") != name.npos) { MessageBeep(MB_ICONWARNING); return; }
+    end_rename();
+    if (name != was) change(path, name);
 }
 
 static bool erase_selection() {
@@ -880,12 +946,17 @@ static bool key(WPARAM k) {
         g_caret_on = true;
         redraw();
     };
+    if (g_rename && (k == VK_DOWN || k == VK_UP || k == VK_NEXT || k == VK_PRIOR)) return true;
     switch (k) {
+    case VK_F2:
+        if (!g_rename && g_sel < int(g_res.items.size()) && (g_res.items[g_sel].kind == Kind::File || g_res.items[g_sel].kind == Kind::Folder)) start_rename(g_res.items[g_sel]);
+        return true;
     case VK_ESCAPE:
-        if (g_text.empty()) hide();
+        if (g_rename) end_rename();
+        else if (g_text.empty()) hide();
         else { g_text.clear(); g_caret = g_anchor = 0; edited(); }
         return true;
-    case VK_RETURN: activate(ctrl && shift ? ADMIN : ctrl ? REVEAL : OPEN); return true;
+    case VK_RETURN: if (g_rename) finish_rename(); else activate(ctrl && shift ? ADMIN : ctrl ? REVEAL : OPEN); return true;
     case VK_DOWN: select(g_sel + 1 < int(g_res.items.size()) ? g_sel + 1 : 0); return true;
     case VK_UP: select(g_sel ? g_sel - 1 : int(g_res.items.size()) - 1); return true;
     case VK_NEXT: select(g_sel + kPage); return true;
@@ -914,7 +985,7 @@ static bool key(WPARAM k) {
     case 'X': {
         auto [a, b] = std::minmax(g_caret, g_anchor);
         // The whole query is preselected on open, so Ctrl+C copies the hit unless text was picked by hand.
-        if (k == 'C' && b - a == g_text.size() && g_sel < int(g_res.items.size())) copy(g_res.items[g_sel].kind == Kind::App ? g_res.items[g_sel].title : g_res.items[g_sel].target);
+        if (k == 'C' && !g_rename && b - a == g_text.size() && g_sel < int(g_res.items.size())) copy(g_res.items[g_sel].kind == Kind::App ? g_res.items[g_sel].title : g_res.items[g_sel].target);
         else copy(g_text.substr(a, b - a));
         if (k == 'X' && erase_selection()) edited();
         return true;
@@ -1035,6 +1106,70 @@ static void menu() {
     }
 }
 
+static void item_menu(POINT at) {
+    if (g_sel >= int(g_res.items.size())) return;
+    const Item it = g_res.items[g_sel]; // results may change while the menu is open
+    bool admin = g_engine->status().elevated, app = it.kind == Kind::App, web = it.kind == Kind::Web, dir = it.kind == Kind::Folder;
+    std::wstring file = app ? link_target(it.target) : web ? L"" : it.target; // Store apps have none
+    std::wstring ext = fold(std::filesystem::path(file).extension().native());
+    bool runs = !dir && (app || ext == L".exe" || ext == L".bat" || ext == L".cmd" || ext == L".msc" || ext == L".lnk");
+
+    HMENU m = CreatePopupMenu();
+    auto add = [&](UINT id, const wchar_t* de, const wchar_t* en) { AppendMenuW(m, MF_STRING, id, T(de, en)); };
+    auto line = [&] { AppendMenuW(m, MF_SEPARATOR, 0, nullptr); };
+    add(DO_OPEN, L"Öffnen\tEnter", L"Open\tEnter");
+    SetMenuDefaultItem(m, DO_OPEN, FALSE);
+    if (runs) add(DO_ADMIN, L"Als Administrator ausführen\tStrg+Umschalt+Enter", L"Run as administrator\tCtrl+Shift+Enter");
+    if (it.kind == Kind::File && !admin) add(DO_WITH, L"Öffnen mit…", L"Open with…"); // would pass our admin rights on
+    if (!file.empty()) add(DO_REVEAL, L"Im Ordner zeigen\tStrg+Enter", L"Show in folder\tCtrl+Enter");
+    if (dir && !admin) add(DO_TERMINAL, L"Im Terminal öffnen", L"Open in Terminal");
+    if (!app && !web) {
+        line();
+        add(DO_COPY, L"Kopieren", L"Copy");
+        add(DO_CUT, L"Ausschneiden", L"Cut");
+    }
+    if (!file.empty()) add(DO_PATH, L"Pfad kopieren", L"Copy path");
+    if (!app && !web) {
+        line();
+        add(DO_RENAME, L"Umbenennen\tF2", L"Rename\tF2");
+        add(DO_RECYCLE, L"In den Papierkorb", L"Move to Recycle Bin");
+    }
+    if (app) {
+        line();
+        add(DO_UNINSTALL, L"Deinstallieren…", L"Uninstall…");
+    }
+    if (!file.empty()) {
+        line();
+        add(DO_PROPERTIES, L"Eigenschaften\tAlt+Enter", L"Properties\tAlt+Enter");
+    }
+    UINT cmd = TrackPopupMenu(m, TPM_RETURNCMD | TPM_RIGHTBUTTON, at.x, at.y, 0, g_wnd, nullptr);
+    DestroyMenu(m);
+
+    auto away = [&](auto job) { // leaves the search and works in a thread
+        AllowSetForegroundWindow(ASFW_ANY);
+        hide();
+        std::thread([job] {
+            (void)CoInitializeEx(nullptr, COINIT_APARTMENTTHREADED | COINIT_DISABLE_OLE1DDE);
+            job();
+            CoUninitialize();
+        }).detach();
+    };
+    switch (cmd) {
+    case DO_OPEN: activate(it, OPEN); break;
+    case DO_ADMIN: activate(it, ADMIN); break;
+    case DO_REVEAL: activate(it, REVEAL); break;
+    case DO_WITH: away([=] { open_with(nullptr, file); }); break;
+    case DO_TERMINAL: away([=] { open_terminal(file); }); break;
+    case DO_COPY: copy_file(g_wnd, file, false); break;
+    case DO_CUT: copy_file(g_wnd, file, true); break;
+    case DO_PATH: copy(file); break;
+    case DO_RENAME: start_rename(it); break;
+    case DO_RECYCLE: change(file, {}); break;
+    case DO_UNINSTALL: activate({Kind::Folder, L"", L"", L"ms-settings:appsfeatures"}, OPEN, false); break;
+    case DO_PROPERTIES: hide(); show_properties(file); break;
+    }
+}
+
 // ---------------------------------------------------------------- window
 
 static D2D1_POINT_2F point(LPARAM l) { return {GET_X_LPARAM(l) / scale() - kEdge, GET_Y_LPARAM(l) / scale() - kEdge}; }
@@ -1046,6 +1181,25 @@ static int row_at(D2D1_POINT_2F p) {
     for (size_t i = 0; i < g_y.size(); i++)
         if (y >= g_y[i] && y < g_y[i] + kRow) return int(i);
     return -1;
+}
+
+static bool on_bar(D2D1_POINT_2F p) { return inside(p) && any() && g_list > view() && p.x >= kWidth - 18 && p.y >= kBar && p.y < kBar + view(); }
+
+static void heat_bar(bool hot) {
+    if (hot == g_bar_hot) return;
+    g_bar_hot = hot;
+    SetTimer(g_wnd, TIMER_BAR, USER_TIMER_MINIMUM, nullptr); // stops itself once the bar has its size
+}
+
+static void drag_bar(float y) {
+    float len = thumb().len, room = view() - 16 - len;
+    g_scroll = std::clamp((y - *g_drag - kBar - 8) / std::max(1.f, room), 0.f, 1.f) * (g_list - view());
+    if (!g_rename) // Enter must never open a row that is out of sight
+        while (g_y[g_sel] < g_scroll && g_sel + 1 < int(g_y.size())) g_sel++;
+    if (!g_rename)
+        while (g_y[g_sel] + kRow > g_scroll + view() && g_sel) g_sel--;
+    place_pill(false);
+    redraw();
 }
 
 static LRESULT CALLBACK proc(HWND w, UINT m, WPARAM wp, LPARAM lp) {
@@ -1061,6 +1215,12 @@ static LRESULT CALLBACK proc(HWND w, UINT m, WPARAM wp, LPARAM lp) {
     case WM_TIMER:
         if (wp == TIMER_CARET) { g_caret_on = !g_caret_on; redraw(); }
         if (wp == TIMER_UPDATE) look_for_update(false);
+        if (wp == TIMER_BAR) {
+            float to = g_bar_hot ? 1.f : 0.f;
+            g_bar = motion() && std::abs(to - g_bar) > .04f ? g_bar + (to - g_bar) * .28f : to;
+            if (g_bar == to) KillTimer(w, TIMER_BAR);
+            redraw();
+        }
         if (wp == TIMER_FIT) KillTimer(w, TIMER_FIT), size_window();
         return 0;
     case WM_HOTKEY: {
@@ -1074,33 +1234,74 @@ static LRESULT CALLBACK proc(HWND w, UINT m, WPARAM wp, LPARAM lp) {
         if (wp >= 32 && wp != 127) { wchar_t c = wchar_t(wp); insert({&c, 1}); }
         return 0;
     case WM_KEYDOWN: if (key(wp)) return 0; break;
-    case WM_SYSKEYDOWN: if (wp == VK_F4) { hide(); return 0; } break;
+    case WM_SYSKEYDOWN:
+        if (wp == VK_F4) { hide(); return 0; }
+        if (wp == VK_RETURN && !g_rename && g_sel < int(g_res.items.size())) {
+            const Item it = g_res.items[g_sel];
+            if (std::wstring file = it.kind == Kind::App ? link_target(it.target) : it.kind == Kind::Web ? L"" : it.target; !file.empty()) hide(), show_properties(file);
+            return 0;
+        }
+        break;
+    case WM_CONTEXTMENU: {
+        if (g_rename || !any()) return 0;
+        POINT p{GET_X_LPARAM(lp), GET_Y_LPARAM(lp)};
+        if (lp == -1) p = {LONG((kEdge + 70) * scale()), LONG((kEdge + kBar + g_y[g_sel] - g_scroll + kRow - 8) * scale())}; // from the keyboard
+        else ScreenToClient(w, &p);
+        int row = row_at(point(MAKELPARAM(p.x, p.y)));
+        if (row < 0) return 0;
+        select(row);
+        ClientToScreen(w, &p);
+        item_menu(p);
+        return 0;
+    }
     case WM_SYSCHAR: return 0;                  // no beep, no system menu
     case WM_MOUSEMOVE: {
         POINT p;
         GetCursorPos(&p);
         if (p.x == g_mouse.x && p.y == g_mouse.y) return 0; // window moved, not the mouse
         g_mouse = p;
-        if (int r = row_at(point(lp)); r >= 0 && r != g_sel) select(r);
+        if (g_drag) { drag_bar(point(lp).y); return 0; }
+        TRACKMOUSEEVENT leave{sizeof leave, TME_LEAVE, w, 0};
+        TrackMouseEvent(&leave);
+        heat_bar(on_bar(point(lp)));
+        if (g_bar_hot) return 0;
+        if (int r = row_at(point(lp)); r >= 0 && r != g_sel && !g_rename) select(r);
         return 0;
     }
+    case WM_MOUSELEAVE: if (!g_drag) heat_bar(false); return 0;
+    case WM_LBUTTONDOWN:
+        if (auto p = point(lp); on_bar(p)) {
+            auto [top, len] = thumb();
+            g_drag = p.y >= top && p.y < top + len ? p.y - top : len / 2; // beside the thumb: jump there
+            SetCapture(w);
+            heat_bar(true);
+            drag_bar(p.y);
+        }
+        return 0;
+    case WM_CAPTURECHANGED:
+        g_drag.reset();
+        redraw();
+        return 0;
     case WM_LBUTTONUP:
-        if (int r = row_at(point(lp)); r >= 0) { g_sel = r; activate(GetKeyState(VK_CONTROL) < 0 ? REVEAL : OPEN); }
-        else if (!inside(point(lp))) hide();    // clicked the shadow
+        if (g_drag) { ReleaseCapture(); heat_bar(on_bar(point(lp))); }
+        else if (on_bar(point(lp))) {}
+        else if (g_rename) end_rename();             // a click elsewhere only cancels
+        else if (int r = row_at(point(lp)); r >= 0) { g_sel = r; activate(GetKeyState(VK_CONTROL) < 0 ? REVEAL : OPEN); }
+        else if (!inside(point(lp))) hide();    // clicked beside the panel
         else if (g_update_ready && any() && point(lp).y > g_ui.height - kFoot) apply_update();
         return 0;
     case WM_MOUSEWHEEL: {
         g_scroll = std::clamp(g_scroll - GET_WHEEL_DELTA_WPARAM(wp) * kRow * 2 / WHEEL_DELTA, 0.f, std::max(0.f, g_list - view()));
         POINT p{GET_X_LPARAM(lp), GET_Y_LPARAM(lp)};
         ScreenToClient(w, &p);
-        if (int r = row_at(point(MAKELPARAM(p.x, p.y))); r >= 0) g_sel = r;
+        if (int r = row_at(point(MAKELPARAM(p.x, p.y))); r >= 0 && !g_rename) g_sel = r;
         place_pill(false);
         redraw();
         return 0;
     }
     case WM_RESULTS: {
         std::unique_ptr<Results> r(reinterpret_cast<Results*>(lp));
-        if (r->seq != g_seq) return 0;
+        if (r->seq != g_seq || g_rename) return 0;
         static std::wstring last;
         bool same = last == g_text;             // index refresh: keep the user's place
         std::wstring keep = same && g_sel < int(g_res.items.size()) ? g_res.items[g_sel].target : L"";
@@ -1143,8 +1344,19 @@ static LRESULT CALLBACK proc(HWND w, UINT m, WPARAM wp, LPARAM lp) {
         redraw();
         return 0;
     }
+    case WM_CHANGED: { // show it at once, the index follows on its own
+        std::unique_ptr<std::pair<std::wstring, std::wstring>> c(reinterpret_cast<std::pair<std::wstring, std::wstring>*>(lp));
+        auto& [from, to] = *c;
+        if (to.empty()) g_res.total -= std::min<uint64_t>(g_res.total, std::erase_if(g_res.items, [&](const Item& i) { return i.kind != Kind::App && (i.target == from || i.target.starts_with(from + L"\\")); }));
+        else for (auto& i : g_res.items) if (i.target == from) i.target = to, i.title = std::filesystem::path(to).filename().native();
+        arrange();
+        select(g_sel, false);
+        fit(IsWindowVisible(w));
+        return 0;
+    }
     case WM_INDEX:
         g_index_dirty = false;
+        if (g_rename) { g_res.seq = 0; return 0; } // end_rename() asks again
         if (IsWindowVisible(w) && !g_text.empty()) send_query();
         return 0;
     case WM_UPDATE: {
@@ -1234,6 +1446,7 @@ int WINAPI wWinMain(HINSTANCE inst, HINSTANCE, PWSTR args, int) {
     yuppi::Engine engine(g_data);
     g_engine = &engine;
 
+    dark_menus();
     WNDCLASSEXW wc{sizeof wc};
     wc.lpfnWndProc = proc;
     wc.hInstance = inst;

@@ -14,11 +14,13 @@ struct Hit {
     std::wstring path;   // full path
     bool is_dir = false;
     int score = 0;       // higher is better; comparable across hits of one query
+    bool fuzzy = false;  // only similar to the query; these always score below exact hits
 };
 
 struct Result {
     std::vector<Hit> hits;   // best first, at most `limit`
-    uint64_t total = 0;      // all matches, not just the returned ones
+    uint64_t total = 0;      // all matches, not just the returned ones, fuzzy hits not included
+    uint64_t fuzzy = 0;      // how many of `hits`, at the end, are only similar
     double ms = 0;           // time spent in the engine
     bool cancelled = false;  // a newer query superseded this one
 };
@@ -46,6 +48,8 @@ public:
     // Space separated terms are ANDed, case-insensitive, any order.
     // A term containing \ or / matches against the full path.
     // Also: "quoted phrase", *.ext and ? wildcards, ext:pdf, folder: / file:
+    // When few names match, similar ones follow (typos, joined words); quoted,
+    // wildcard and path terms are always taken literally.
     Result search(std::wstring_view query, size_t limit = 50);
 
     Status status() const;

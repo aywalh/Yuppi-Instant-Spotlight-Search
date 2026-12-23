@@ -14,7 +14,8 @@ namespace json = winrt::Windows::Data::Json;
 
 #define WIDEN2(x) L##x
 #define WIDEN(x) WIDEN2(x)
-static constexpr wchar_t kLatest[] = L"https://api.github.com/repos/aywalh/yuppi/releases/latest";
+// By number, so renaming the repo never cuts off installed copies.
+static constexpr wchar_t kLatest[] = L"https://api.github.com/repositories/1508115464/releases/latest";
 static constexpr size_t kMaxDownload = 64 << 20;
 
 struct HttpClose { void operator()(void* h) const { WinHttpCloseHandle(h); } };

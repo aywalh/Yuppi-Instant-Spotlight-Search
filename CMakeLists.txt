@@ -1,5 +1,5 @@
 cmake_minimum_required(VERSION 3.21)
-project(yuppi VERSION 0.3.2 LANGUAGES CXX RC)
+project(yuppi VERSION 0.4.0 LANGUAGES CXX RC)
 set(CMAKE_CXX_STANDARD 20)
 set(CMAKE_CXX_STANDARD_REQUIRED ON)
 set(CMAKE_MSVC_RUNTIME_LIBRARY "MultiThreaded$<$<CONFIG:Debug>:Debug>") # single exe, no redist
@@ -15,7 +15,7 @@ add_executable(bench src/bench.cpp)
 target_link_libraries(bench PRIVATE engine user32)
 
 if(EXISTS ${CMAKE_SOURCE_DIR}/src/main.cpp)
-  add_executable(yuppi WIN32 src/main.cpp src/update.cpp src/apps.cpp src/yuppi.rc)
+  add_executable(yuppi WIN32 src/main.cpp src/actions.cpp src/update.cpp src/apps.cpp src/yuppi.rc)
   target_link_options(yuppi PRIVATE /MANIFEST:NO) # comes from yuppi.rc
   target_link_libraries(yuppi PRIVATE engine user32 gdi32 shell32 ole32 shlwapi d2d1 dwrite d3d11 dxgi coremessaging winhttp bcrypt propsys advapi32 windowsapp)
 endif()
