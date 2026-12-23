@@ -21,7 +21,7 @@
 #include "install.h"
 using Microsoft::WRL::ComPtr;
 
-constexpr float kW = 720, kH = 636, kFilm = 440, kEdge = 40, kRadius = 28; // DIPs; kEdge is room for the shadow
+constexpr float kW = 720, kH = 636, kFilm = 440, kRadius = 28; // DIPs
 constexpr D2D1_COLOR_F kBack{10 / 255.f, 10 / 255.f, 11 / 255.f, 1};
 constexpr wchar_t kClass[] = L"YuppiSetup";
 
@@ -70,7 +70,7 @@ static float ease(double t) { float x = 1 - float(std::clamp(t, 0., 1.)); return
 static float scale() { // smaller than the screen's own scale if the window would not fit
     MONITORINFO m{sizeof m};
     GetMonitorInfoW(MonitorFromWindow(g_wnd, MONITOR_DEFAULTTONEAREST), &m);
-    return std::min(GetDpiForWindow(g_wnd) / 96.f, float(m.rcWork.bottom - m.rcWork.top) / (kH + 2 * kEdge));
+    return std::min(GetDpiForWindow(g_wnd) / 96.f, float(m.rcWork.bottom - m.rcWork.top) / kH);
 }
 
 // ---------------------------------------------------------------- pages
@@ -248,8 +248,8 @@ static bool make_device() {
     ComPtr<ID2D1Bitmap1> target;
     float s = scale();
     DXGI_SWAP_CHAIN_DESC1 d{};
-    d.Width = UINT((kW + 2 * kEdge) * s + .5f);
-    d.Height = UINT((kH + 2 * kEdge) * s + .5f);
+    d.Width = UINT(kW * s + .5f);
+    d.Height = UINT(kH * s + .5f);
     d.Format = DXGI_FORMAT_B8G8R8A8_UNORM;
     d.SampleDesc.Count = 1;
     d.BufferUsage = DXGI_USAGE_RENDER_TARGET_OUTPUT;
@@ -304,8 +304,7 @@ static void paint(double t) {
     if (in < 1) g_dc->PushLayer(&all, nullptr);
     D2D1_RECT_F panel{0, 0, kW, kH};
     float z = .96f + .04f * in;
-    g_dc->SetTransform(D2D1::Matrix3x2F::Scale(z, z, {kW / 2, kH / 2}) * D2D1::Matrix3x2F::Translation(kEdge, kEdge));
-    for (float d = 32; d > 0; d -= 2) { auto r = grow(panel, d); r.top += 12; r.bottom += 8; fill(r, kRadius + d, {0, 0, 0, .022f}); }
+    g_dc->SetTransform(D2D1::Matrix3x2F::Scale(z, z, {kW / 2, kH / 2}));
 
     ComPtr<ID2D1RoundedRectangleGeometry> shape;
     g_d2d->CreateRoundedRectangleGeometry(D2D1::RoundedRect(panel, kRadius, kRadius), &shape);
@@ -398,7 +397,7 @@ static void paint(double t) {
 
 static void place(bool center) {
     float s = scale();
-    int w = int((kW + 2 * kEdge) * s + .5f), h = int((kH + 2 * kEdge) * s + .5f);
+    int w = int(kW * s + .5f), h = int(kH * s + .5f);
     MONITORINFO m{sizeof m};
     GetMonitorInfoW(MonitorFromWindow(g_wnd, MONITOR_DEFAULTTONEAREST), &m);
     auto& r = m.rcWork;
@@ -407,7 +406,7 @@ static void place(bool center) {
 
 static int under(POINT p) { // p on the screen; -1 outside the panel
     ScreenToClient(g_wnd, &p);
-    float s = scale(), x = p.x / s - kEdge, y = p.y / s - kEdge;
+    float s = scale(), x = p.x / s, y = p.y / s;
     return x < 0 || y < 0 || x >= kW || y >= kH ? -1 : hit(x, y);
 }
 
