@@ -40,7 +40,7 @@ The files aren't code-signed yet, so Windows may warn you the first time.
 
 <br clear="all">
 
-https://github.com/user-attachments/assets/995c8ee1-ff3a-4c3d-8ea8-dfa49879094a
+https://github.com/user-attachments/assets/4b527946-7bd0-415c-82aa-96a59dc2a429
 
 <picture>
   <source media="(max-width: 543px)" srcset="docs/readme/find-s.svg">
